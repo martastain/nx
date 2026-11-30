@@ -48,6 +48,7 @@ line-ending = "auto"
 select = ["ALL"]
 
 ignore = [
+  "CPY001",
   "BLE",     # FIXME: blind exceptions. I don't like them either, but they are useful in some cases
   "COM812",  # OK: messes with formatter
   "D",       # FIXME: docstrings. Naaah.

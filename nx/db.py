@@ -106,6 +106,9 @@ class DB:
                     max_size=config.postgres_pool_size,
                     max_inactive_connection_lifetime=config.postgres_max_inactive_connection_lifetime,
                 )
+                # min_size=0 opens nothing, so probe once to fail fast on bad config
+                async with self._pool.acquire():
+                    pass
             except Exception as e:
                 logger.error(f"Failed to connect to the database: {e}")
                 logger.error(

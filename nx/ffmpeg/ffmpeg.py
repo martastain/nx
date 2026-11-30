@@ -110,7 +110,7 @@ def update_progress_object(progress: FFmpegProgress, line: str) -> bool:
     return progress_changed
 
 
-async def ffmpeg(  # noqa: C901, PLR0913
+async def ffmpeg(  # noqa: C901, PLR0913, PLR0917
     cmd: list[str],
     progress_handler: Callable[[FFmpegProgress], Awaitable[None]] | None = None,
     custom_handlers: list[Callable[[str], Awaitable[None]]] | None = None,

@@ -325,7 +325,9 @@ class Redis:
         assert self._pool is not None, "Redis pool is not initialized"
         await self._pool.execute_command("ping")  # type: ignore[no-untyped-call]
 
-    async def iterate(self, namespace: str) -> AsyncGenerator[tuple[str, str]]:
+    async def iterate(
+        self, namespace: str
+    ) -> AsyncGenerator[tuple[str, bytes | str | None]]:
         """Iterate over stored keys
 
         Yield (key, payload) tuples matching given namespace.

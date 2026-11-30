@@ -1,7 +1,14 @@
 from typing import Any, Self, cast
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, PostgresDsn, RedisDsn, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PostgresDsn,
+    RedisDsn,
+    field_validator,
+    model_validator,
+)
 
 from .fields import (
     LogLevel,
@@ -34,8 +41,8 @@ class ConfigModel(BaseModel):
     postgres_name: PostgresName = None
     postgres_user: PostgresUser = None
     postgres_password: PostgresPassword = None
-    postgres_pool_size: int = 10
-    postgres_max_inactive_connection_lifetime: int = 20
+    postgres_pool_size: int = Field(10, ge=1)
+    postgres_max_inactive_connection_lifetime: int = Field(300, ge=0)
 
     #
     # Tools setup
@@ -61,6 +68,8 @@ class ConfigModel(BaseModel):
             else self.postgres_password
         )
         host = parsed.hostname if self.postgres_host is None else self.postgres_host
+        if not host:
+            raise ValueError("Postgres host is not set")
         port = parsed.port or 5432 if self.postgres_port is None else self.postgres_port
         database = parsed.path[1:] if self.postgres_name is None else self.postgres_name
 

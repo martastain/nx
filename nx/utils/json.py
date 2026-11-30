@@ -1,4 +1,4 @@
-import datetime
+import datetime as dt
 import json
 from typing import Any
 
@@ -10,7 +10,7 @@ def json_loads(s: str | bytes | bytearray) -> Any:
 
 def default_serializer(obj: Any) -> Any:
     """Default JSON serializer for objects not serializable by default json code"""
-    if isinstance(obj, datetime.datetime | datetime.date):
+    if isinstance(obj, dt.datetime | dt.date):
         return obj.isoformat()
     raise TypeError(f"Type {type(obj)} not serializable")
 
