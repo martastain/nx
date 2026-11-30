@@ -34,6 +34,8 @@ class ConfigModel(BaseModel):
     postgres_name: PostgresName = None
     postgres_user: PostgresUser = None
     postgres_password: PostgresPassword = None
+    postgres_pool_size: int = 10
+    postgres_max_inactive_connection_lifetime: int = 20
 
     #
     # Tools setup

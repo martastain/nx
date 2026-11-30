@@ -102,6 +102,9 @@ class DB:
                 self._pool = await asyncpg.create_pool(
                     str(config.postgres_url),
                     init=self._init_connection,
+                    min_size=0,
+                    max_size=config.postgres_pool_size,
+                    max_inactive_connection_lifetime=config.postgres_max_inactive_connection_lifetime,
                 )
             except Exception as e:
                 logger.error(f"Failed to connect to the database: {e}")
