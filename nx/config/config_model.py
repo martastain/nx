@@ -1,4 +1,4 @@
-from typing import Any, Self, cast
+from typing import Annotated, Any, Self, cast
 from urllib.parse import urlparse
 
 from pydantic import (
@@ -41,10 +41,39 @@ class ConfigModel(BaseModel):
     postgres_name: PostgresName = None
     postgres_user: PostgresUser = None
     postgres_password: PostgresPassword = None
-    postgres_pool_size: int = Field(10, ge=1)
-    postgres_max_inactive_connection_lifetime: int = Field(300, ge=0)
-    # seconds before a connection to an unresponsive server is dropped; 0 = OS default
-    postgres_tcp_timeout: int = Field(30, ge=0, le=86400)
+
+    #
+    # Database tweaks
+    #
+
+    postgres_pool_size: Annotated[
+        int,
+        Field(
+            ge=1,
+            title="Default Postgres pool size",
+        ),
+    ] = 10
+
+    postgres_max_inactive_connection_lifetime: Annotated[
+        int,
+        Field(
+            title="Postgres inactive connection lifetime",
+            ge=0,
+        ),
+    ] = 300
+
+    postgres_tcp_timeout: Annotated[
+        int,
+        Field(
+            title="Postgres TCP Timeout",
+            description=(
+                "Seconds before a connection to an unresponsive server is dropped; "
+                "0 = OS default"
+            ),
+            ge=0,
+            le=86400,
+        ),
+    ] = 30
 
     #
     # Tools setup
