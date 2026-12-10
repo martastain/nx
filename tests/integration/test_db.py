@@ -1,5 +1,6 @@
 import asyncio
 import datetime as dt
+import socket
 import uuid
 
 import pytest
@@ -249,3 +250,14 @@ async def test_db_iterate_sees_the_writes_of_its_transaction() -> None:
         await nx.db.execute(f"DROP TABLE IF EXISTS {table_name}")
 
     assert sorted(values) == [1, 2]
+
+
+async def test_db_sets_tcp_timeout_on_pool_connections() -> None:
+    async with nx.db.acquire() as conn:
+        sock = conn._con._transport.get_extra_info("socket")  # noqa: SLF001
+        if sock.family not in (socket.AF_INET, socket.AF_INET6):
+            pytest.skip("not a TCP connection")
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            timeout = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT)
+            assert timeout == nx.config.postgres_tcp_timeout * 1000

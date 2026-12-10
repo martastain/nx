@@ -36,6 +36,8 @@ def test_postgres_empty_host_override_is_rejected() -> None:
     [
         {"postgres_pool_size": 0},
         {"postgres_max_inactive_connection_lifetime": -1},
+        {"postgres_tcp_timeout": -1},
+        {"postgres_tcp_timeout": 86401},
     ],
 )
 def test_invalid_pool_settings_are_rejected(overrides: dict[str, int]) -> None:

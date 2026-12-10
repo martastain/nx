@@ -2,6 +2,7 @@ __all__ = ["db"]
 
 import asyncio
 import datetime as dt
+import socket
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -62,6 +63,31 @@ def timestamptz_decoder(v: Any) -> dt.datetime:
     raise ValueError
 
 
+def set_tcp_timeout(conn: asyncpg.Connection, timeout: int) -> None:
+    """Drop the connection when the server stops responding for `timeout` seconds.
+
+    Without this, a query on a connection to a dead host (e.g. after a failover)
+    hangs until the kernel gives up retransmitting, about 15 minutes.
+    Unlike asyncpg's command_timeout, this does not limit long-running queries:
+    a live server keeps acknowledging keepalive probes.
+    """
+    # asyncpg has no public API for socket options
+    sock = conn._transport.get_extra_info("socket")  # type: ignore[attr-defined] # noqa: SLF001
+    if sock is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+        return  # unix socket
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    # On Linux TCP_USER_TIMEOUT decides when to give up, keepalive only probes.
+    # Elsewhere (no TCP_USER_TIMEOUT) idle + intvl * cnt ~= timeout.
+    for name, value in (
+        ("TCP_KEEPIDLE", max(1, timeout // 2)),
+        ("TCP_KEEPINTVL", max(1, timeout // 6)),
+        ("TCP_KEEPCNT", 3),
+        ("TCP_USER_TIMEOUT", timeout * 1000),
+    ):
+        if hasattr(socket, name):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+
+
 class DB:
     _instance: "DB | None" = None
     _pool: asyncpg.pool.Pool | None = None
@@ -73,6 +99,8 @@ class DB:
         return cast("Self", cls._instance)
 
     async def _init_connection(self, conn) -> None:  # type: ignore[no-untyped-def]
+        if config.postgres_tcp_timeout:
+            set_tcp_timeout(conn, config.postgres_tcp_timeout)
         await conn.set_type_codec(
             "jsonb",
             encoder=json_dumps,

@@ -43,6 +43,8 @@ class ConfigModel(BaseModel):
     postgres_password: PostgresPassword = None
     postgres_pool_size: int = Field(10, ge=1)
     postgres_max_inactive_connection_lifetime: int = Field(300, ge=0)
+    # seconds before a connection to an unresponsive server is dropped; 0 = OS default
+    postgres_tcp_timeout: int = Field(30, ge=0, le=86400)
 
     #
     # Tools setup
