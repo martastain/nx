@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import socket
 import sys
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -23,6 +24,12 @@ _current_connection: ContextVar["PoolConnectionProxy | None"] = ContextVar(
     "_current_connection", default=None
 )
 
+# Kept apart from _current_connection, so writes nested in a readonly block
+# don't pick up a replica connection
+_current_replica: ContextVar["PoolConnectionProxy | None"] = ContextVar(
+    "_current_replica", default=None
+)
+
 CommitHook = Callable[[], Awaitable[Any]]
 
 # Hooks of the current (outermost) transaction, run after it commits
@@ -31,6 +38,9 @@ _commit_hooks: ContextVar[list[CommitHook] | None] = ContextVar(
 )
 
 _connection_lock = asyncio.Lock()
+
+# Seconds a failing read replica is skipped before it is tried again
+REPLICA_RETRY_AFTER = 30
 
 
 async def _run_commit_hooks(hooks: list[CommitHook]) -> None:
@@ -91,6 +101,8 @@ def set_tcp_timeout(conn: asyncpg.Connection, timeout: int) -> None:
 class DB:
     _instance: "DB | None" = None
     _pool: asyncpg.pool.Pool | None = None
+    _replica_pool: asyncpg.pool.Pool | None = None
+    _replica_down_until: float = 0.0
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         _ = args, kwargs
@@ -120,22 +132,26 @@ class DB:
             schema="pg_catalog",
         )
 
+    async def _create_pool(self, url: str) -> asyncpg.pool.Pool:
+        # min_size=0: opens no connection until the first acquire
+        return await asyncpg.create_pool(
+            url,
+            init=self._init_connection,
+            min_size=0,
+            max_size=config.postgres_pool_size,
+            max_inactive_connection_lifetime=config.postgres_max_inactive_connection_lifetime,
+        )
+
     async def _connect(self) -> None:
-        """Create a Postgres connection pool."""
+        """Create the Postgres connection pools."""
         async with _connection_lock:
             if self._pool is not None:
                 return  # Double check
 
             try:
-                self._pool = await asyncpg.create_pool(
-                    str(config.postgres_url),
-                    init=self._init_connection,
-                    min_size=0,
-                    max_size=config.postgres_pool_size,
-                    max_inactive_connection_lifetime=config.postgres_max_inactive_connection_lifetime,
-                )
-                # min_size=0 opens nothing, so probe once to fail fast on bad config
-                async with self._pool.acquire():
+                pool = await self._create_pool(str(config.postgres_url))
+                # Probe once to fail fast on bad config
+                async with pool.acquire():
                     pass
             except Exception as e:
                 logger.error(f"Failed to connect to the database: {e}")
@@ -145,37 +161,91 @@ class DB:
                 )
                 sys.exit(1)
 
+            if config.postgres_replica_url is not None:
+                # Not probed: a dead replica trips the breaker on first use
+                self._replica_pool = await self._create_pool(
+                    str(config.postgres_replica_url)
+                )
+            self._pool = pool  # last: it marks the pools as ready
+
+    async def _replica_acquire(
+        self,
+        timeout: int | None,  # noqa: ASYNC109
+    ) -> "PoolConnectionProxy | None":
+        """A replica connection, or None while the replica is failing.
+
+        After a failure the replica is skipped for REPLICA_RETRY_AFTER seconds,
+        so its outage costs one failed connect per period, not one per query.
+        """
+        if self._replica_pool is None or time.monotonic() < self._replica_down_until:
+            return None
+        try:
+            return await self._replica_pool.acquire(timeout=timeout)
+        except (OSError, asyncpg.PostgresError) as e:
+            # OSError includes TimeoutError: a full replica pool also sheds to primary
+            self._replica_down_until = time.monotonic() + REPLICA_RETRY_AFTER
+            logger.warning(
+                f"Read replica unavailable, using primary "
+                f"for {REPLICA_RETRY_AFTER}s: {e}"
+            )
+            return None
+
+    async def _pool_acquire(
+        self,
+        *,
+        readonly: bool,
+        timeout: int | None,  # noqa: ASYNC109
+    ) -> tuple[asyncpg.pool.Pool, "PoolConnectionProxy"]:
+        """Acquire a new connection, from the replica if readonly and available."""
+        if self._pool is None:
+            await self._connect()
+        assert self._pool is not None, "Database pool is not initialized"
+
+        if readonly and (conn := await self._replica_acquire(timeout)) is not None:
+            assert self._replica_pool is not None
+            return self._replica_pool, conn
+
+        return self._pool, await self._pool.acquire(timeout=timeout)
+
     @asynccontextmanager
     async def acquire(
         self,
         *,
         timeout: int | None = None,  # noqa: ASYNC109
         force_new: bool = False,
+        readonly: bool = False,
     ) -> AsyncIterator["PoolConnectionProxy"]:
         """Resolve the current connection from the contextvar or acquire a new one.
         If the connection is not available, create a new one.
+
+        With `readonly`, a new connection comes from the read replica (when
+        configured and reachable). Its data may lag behind the primary. A
+        connection already held on the primary is still used, so reads in a
+        transaction see its writes.
         """
         conn = _current_connection.get()
         if not force_new and conn is not None:
             yield conn
             return
-
-        if self._pool is None:
-            await self._connect()
-        assert self._pool is not None, "Database pool is not initialized"
+        if readonly and not force_new and (conn := _current_replica.get()):
+            yield conn
+            return
 
         try:
-            connection_proxy = await self._pool.acquire(timeout=timeout)
+            pool, connection_proxy = await self._pool_acquire(
+                readonly=readonly, timeout=timeout
+            )
         except TimeoutError as e:
             raise ConnectionError("Database pool timeout") from e
 
-        token = _current_connection.set(connection_proxy)
+        var = _current_replica if pool is self._replica_pool else _current_connection
+        token = var.set(connection_proxy)
 
         try:
             yield connection_proxy
         finally:
-            _current_connection.reset(token)
-            await self._pool.release(connection_proxy)
+            var.reset(token)
+            await pool.release(connection_proxy)
 
     @asynccontextmanager
     async def transaction(
@@ -261,14 +331,18 @@ class DB:
                 raise RuntimeError("Transaction not started")
             return await conn.prepare(query, *args)
 
-    async def fetch(self, query: str, *args: Any) -> list[asyncpg.Record]:
-        """Fetch a query and return the result."""
-        async with self.acquire() as conn:
+    async def fetch(
+        self, query: str, *args: Any, readonly: bool = False
+    ) -> list[asyncpg.Record]:
+        """Fetch a query and return the result (see `acquire` for readonly)."""
+        async with self.acquire(readonly=readonly) as conn:
             return await conn.fetch(query, *args)
 
-    async def fetchrow(self, query: str, *args: Any) -> asyncpg.Record | None:
-        """Fetch a query and return the first result."""
-        async with self.acquire() as conn:
+    async def fetchrow(
+        self, query: str, *args: Any, readonly: bool = False
+    ) -> asyncpg.Record | None:
+        """Fetch a query and return the first result (see `acquire` for readonly)."""
+        async with self.acquire(readonly=readonly) as conn:
             return await conn.fetchrow(query, *args)
 
     async def iterate(
@@ -276,12 +350,14 @@ class DB:
         query: str,
         *args: Any,
         timeout: int | None = None,  # noqa: ASYNC109
+        readonly: bool = False,
     ) -> AsyncGenerator[asyncpg.Record]:
         """Run a query and yield its rows, read with a cursor.
 
         Inside a transaction the query runs in it, so it sees the
         transaction's own writes and locks. Otherwise it gets a connection
-        of its own, which `timeout` (seconds) waits for.
+        of its own, which `timeout` (seconds) waits for, from the read
+        replica with `readonly`.
         """
         # No context manager and no ContextVar.set() here: a generator may
         # be resumed in, or abandoned by, a different context
@@ -295,18 +371,14 @@ class DB:
                 yield record
             return
 
-        if self._pool is None:
-            await self._connect()
-        assert self._pool is not None, "Database pool is not initialized"
-
-        conn = await self._pool.acquire(timeout=timeout)
+        pool, conn = await self._pool_acquire(readonly=readonly, timeout=timeout)
         try:
             async with conn.transaction():
                 statement = await conn.prepare(query)
                 async for record in statement.cursor(*args):
                     yield record
         finally:
-            await self._pool.release(conn)
+            await pool.release(conn)
 
 
 db = DB()

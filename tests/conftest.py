@@ -14,11 +14,12 @@ DEFAULT_REDIS_URL = "redis://127.0.0.1:56379/0"
 
 
 async def _close_db_pool() -> None:
-    pool = db._pool  # noqa: SLF001
-    if pool is None:
-        return
-    await pool.close()
-    db._pool = None  # noqa: SLF001
+    for attr in ("_pool", "_replica_pool"):
+        pool = getattr(db, attr)
+        if pool is not None:
+            await pool.close()
+            setattr(db, attr, None)
+    db._replica_down_until = 0.0  # noqa: SLF001
 
 
 async def _close_redis_pool() -> None:

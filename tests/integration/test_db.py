@@ -1,9 +1,13 @@
 import asyncio
 import datetime as dt
+import os
 import socket
 import uuid
+from typing import Any
 
+import asyncpg
 import pytest
+import pytest_asyncio
 
 import nx
 
@@ -261,3 +265,109 @@ async def test_db_sets_tcp_timeout_on_pool_connections() -> None:
         if hasattr(socket, "TCP_USER_TIMEOUT"):
             timeout = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT)
             assert timeout == nx.config.postgres_tcp_timeout * 1000
+
+
+@pytest_asyncio.fixture
+async def replica(
+    monkeypatch: pytest.MonkeyPatch, nx_integration: dict[str, str]
+) -> None:
+    """NX_POSTGRES_REPLICA_URL, or else the test Postgres posing as a replica."""
+    url = os.environ.get("NX_POSTGRES_REPLICA_URL")
+    if url is None:
+        url = nx_integration["postgres_url"]
+        sep = "&" if "?" in url else "?"
+        # asyncpg passes unknown DSN parameters on as server settings
+        url = f"{url}{sep}default_transaction_read_only=on"
+    monkeypatch.setenv("NX_POSTGRES_REPLICA_URL", url)
+    nx.initialize(standalone=True)
+
+
+async def _on_replica(**kwargs: bool) -> bool:
+    # On by default in a hot standby and in the posing replica, off on the primary
+    row = await nx.db.fetchrow("SHOW transaction_read_only", **kwargs)
+    assert row is not None
+    return row[0] == "on"
+
+
+@pytest.mark.usefixtures("replica")
+async def test_readonly_queries_use_the_replica() -> None:
+    assert await _on_replica(readonly=True) is True
+    assert await _on_replica() is False
+
+    rows = [
+        row async for row in nx.db.iterate("SHOW transaction_read_only", readonly=True)
+    ]
+    assert rows[0][0] == "on"
+
+
+@pytest.mark.usefixtures("replica")
+async def test_replica_sees_the_writes_of_the_primary() -> None:
+    table_name = f"test_db_replica_{uuid.uuid4().hex}"
+
+    await nx.db.execute(f"CREATE TABLE {table_name} (value integer NOT NULL)")
+    try:
+        await nx.db.execute(f"INSERT INTO {table_name} VALUES (42)")
+        # Streaming replication is asynchronous: wait for it to catch up
+        for _ in range(50):
+            exists = await nx.db.fetchrow(
+                "SELECT to_regclass($1) IS NOT NULL", table_name, readonly=True
+            )
+            if exists and exists[0]:
+                break
+            await asyncio.sleep(0.1)
+        rows = await nx.db.fetch(f"SELECT value FROM {table_name}", readonly=True)
+        assert [row["value"] for row in rows] == [42]
+
+        async with nx.db.acquire(readonly=True) as conn:
+            with pytest.raises(asyncpg.ReadOnlySQLTransactionError):
+                await conn.execute(f"INSERT INTO {table_name} VALUES (1)")
+    finally:
+        await nx.db.execute(f"DROP TABLE IF EXISTS {table_name}")
+
+
+@pytest.mark.usefixtures("replica")
+async def test_readonly_inside_a_transaction_stays_on_the_primary() -> None:
+    async with nx.db.transaction():
+        assert await _on_replica(readonly=True) is False
+
+
+@pytest.mark.usefixtures("replica")
+async def test_writes_nested_in_a_readonly_block_go_to_the_primary() -> None:
+    async with nx.db.acquire(readonly=True) as replica_conn:
+        async with nx.db.acquire(readonly=True) as nested:
+            assert nested is replica_conn
+        assert await _on_replica() is False
+        assert nx.db.is_in_transaction is False
+
+
+async def test_dead_replica_trips_the_breaker(
+    monkeypatch: pytest.MonkeyPatch, nx_integration: dict[str, str]
+) -> None:
+    _ = nx_integration
+    # Nothing listens on port 1
+    monkeypatch.setenv("NX_POSTGRES_REPLICA_URL", "postgresql://nx:nx@127.0.0.1:1/nx")
+    nx.initialize(standalone=True)
+
+    assert await _on_replica(readonly=True) is False  # fell back to the primary
+    replica_pool = nx.db._replica_pool  # noqa: SLF001
+    assert replica_pool is not None
+
+    attempts = 0
+
+    class DeadPool:
+        async def acquire(self, **_: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            raise ConnectionRefusedError
+
+    nx.db._replica_pool = DeadPool()  # type: ignore[assignment]  # noqa: SLF001
+    try:
+        # Tripped: the replica is not tried again until the period ends
+        assert await _on_replica(readonly=True) is False
+        assert attempts == 0
+
+        nx.db._replica_down_until = 0.0  # noqa: SLF001
+        assert await _on_replica(readonly=True) is False
+        assert attempts == 1
+    finally:
+        nx.db._replica_pool = replica_pool  # noqa: SLF001

@@ -31,6 +31,16 @@ class ConfigModel(BaseModel):
     server_port: ServerPort = 8765
     postgres_url: PostgresDsn = PostgresDsn("postgresql://nx:nx@postgres:5432/nx")
     redis_url: RedisDsn = RedisDsn("redis://redis")
+    postgres_replica_url: Annotated[
+        PostgresDsn | None,
+        Field(
+            title="Postgres read replica URL",
+            description=(
+                "Read-only replica for queries run with readonly=True; "
+                "unset or unreachable = use POSTGRES_URL"
+            ),
+        ),
+    ] = None
 
     # database connection overrides
     # The folowing fields are used to override the default connection settings

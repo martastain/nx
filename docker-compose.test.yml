@@ -5,8 +5,35 @@ services:
       POSTGRES_DB: nx_test
       POSTGRES_USER: nx
       POSTGRES_PASSWORD: nx
+    configs:
+      - source: allow-replication
+        target: /docker-entrypoint-initdb.d/allow-replication.sh
     ports:
       - "55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nx -d nx_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+
+  # Hot standby streaming from postgres
+  postgres-replica:
+    image: postgres:16-alpine
+    user: postgres
+    environment:
+      PGPASSWORD: nx
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # -R writes standby.signal and primary_conninfo
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        pg_basebackup -h postgres -U nx -D /tmp/replica -R -X stream &&
+        exec postgres -D /tmp/replica
+    ports:
+      - "55433:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U nx -d nx_test"]
       interval: 2s
@@ -22,3 +49,8 @@ services:
       interval: 2s
       timeout: 5s
       retries: 20
+
+configs:
+  allow-replication:
+    content: |
+      echo "host replication all all scram-sha-256" >> "$$PGDATA/pg_hba.conf"
