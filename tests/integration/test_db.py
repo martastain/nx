@@ -81,6 +81,57 @@ async def test_db_reuses_connection_inside_transaction() -> None:
     assert result == 42
 
 
+async def test_savepoint_isolates_a_statement_error_and_its_hooks() -> None:
+    calls: list[str] = []
+
+    async def hook(name: str) -> None:
+        calls.append(name)
+
+    async with nx.db.transaction() as conn:
+        await nx.db.execute(
+            "CREATE TEMP TABLE items (id int PRIMARY KEY) ON COMMIT DROP"
+        )
+        await nx.db.execute("INSERT INTO items VALUES (1)")
+        await nx.db.on_commit(lambda: hook("before"))
+
+        async def insert_batch() -> None:
+            async with nx.db.transaction(savepoint=True) as nested:
+                assert nested is conn
+                await nx.db.on_commit(lambda: hook("discard"))
+                await nx.db.execute("INSERT INTO items VALUES (2)")
+                await nx.db.execute("INSERT INTO items VALUES (1)")
+
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await insert_batch()
+
+        assert await conn.fetchval("SELECT count(*) FROM items") == 1
+        async with nx.db.transaction(savepoint=True):
+            await nx.db.execute("INSERT INTO items VALUES (2)")
+            await nx.db.on_commit(lambda: hook("keep"))
+        await nx.db.on_commit(lambda: hook("after"))
+        assert calls == []
+
+    assert calls == ["before", "keep", "after"]
+
+
+async def test_released_savepoint_still_depends_on_outer_commit() -> None:
+    calls: list[str] = []
+
+    async def hook() -> None:
+        calls.append("committed")
+
+    async def rollback() -> None:
+        async with nx.db.transaction(savepoint=True):
+            assert nx.db.is_in_transaction
+            async with nx.db.transaction(savepoint=True):
+                await nx.db.on_commit(hook)
+            raise RuntimeError("rollback")
+
+    with pytest.raises(RuntimeError, match="rollback"):
+        await rollback()
+    assert calls == []
+
+
 async def test_db_iterate_streams_rows() -> None:
     table_name = f"test_db_iterate_{uuid.uuid4().hex}"
 

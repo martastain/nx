@@ -282,17 +282,22 @@ class DB:
         *,
         timeout: int | None = None,  # noqa: ASYNC109
         force_new: bool = False,
+        savepoint: bool = False,
     ) -> AsyncIterator["PoolConnectionProxy"]:
         """Acquire a connection from the pool and manage transaction state.
 
-        Inside a transaction, a nested block joins it: nothing is committed
-        until the outermost block ends.
+        Nested blocks join the transaction by default. With savepoint=True,
+        an exception rolls back only the nested block and its commit hooks.
+        Catch the exception outside that block to continue the transaction.
         """
         async with self.acquire(timeout=timeout, force_new=force_new) as connection:
-            if connection.is_in_transaction():
+            nested = connection.is_in_transaction()
+            if nested and not savepoint:
                 yield connection
                 return
 
+            # A fresh connection (force_new) has an independent transaction.
+            parent_hooks = _commit_hooks.get() if nested else None
             hooks: list[CommitHook] = []
             token = _commit_hooks.set(hooks)
             try:
@@ -300,6 +305,11 @@ class DB:
                     yield connection
             finally:
                 _commit_hooks.reset(token)
+            if parent_hooks is not None:
+                # A released savepoint can still be rolled back by its parent.
+                parent_hooks.extend(hooks)
+                return
+
             # Only reached when the transaction committed. The connection is
             # still the current one and no longer in a transaction, so hooks
             # can run statements that refuse a transaction block
