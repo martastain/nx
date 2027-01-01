@@ -46,6 +46,20 @@ REPLICA_RETRY_AFTER = 30
 # query when a server stops answering
 CONNECT_TIMEOUT = 10
 
+# Seconds between attempts to open the first connection, doubled up to the max
+CONNECT_RETRY_DELAY = 1
+CONNECT_RETRY_MAX_DELAY = 30
+
+# The server may come back without a config change. Anything else (rejected
+# login, missing database, bad URL) is not worth retrying.
+_UNAVAILABLE_ERRORS = (
+    OSError,  # refused, timed out, DNS
+    asyncpg.PostgresConnectionError,
+    asyncpg.CannotConnectNowError,  # starting up or shutting down
+    asyncpg.TooManyConnectionsError,
+    asyncpg.TargetServerAttributeNotMatched,  # failover in progress
+)
+
 
 async def _run_commit_hooks(hooks: list[CommitHook]) -> None:
     # The data is already committed: one failing hook must not skip the others
@@ -147,22 +161,39 @@ class DB:
             timeout=CONNECT_TIMEOUT,
         )
 
+    async def _wait_for_server(self, pool: asyncpg.pool.Pool, address: str) -> None:
+        """Open a connection, retrying with backoff while the server is down."""
+        delay = CONNECT_RETRY_DELAY
+        while True:
+            try:
+                async with pool.acquire():
+                    return
+            except _UNAVAILABLE_ERRORS as e:
+                logger.warning(
+                    f"Database at {address} is unavailable, retrying in {delay}s: {e!r}"
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, CONNECT_RETRY_MAX_DELAY)
+
     async def _connect(self) -> None:
         """Create the Postgres connection pools."""
         async with _connection_lock:
             if self._pool is not None:
                 return  # Double check
 
+            # Never log the URL itself: its userinfo and query can hold a password
+            hosts = ",".join(
+                f"{h['host']}:{h['port'] or 5432}" for h in config.postgres_url.hosts()
+            )
+            address = f"{hosts}{config.postgres_url.path or ''}"
+
             try:
                 pool = await self._create_pool(str(config.postgres_url))
-                # Probe once to fail fast on bad config
-                async with pool.acquire():
-                    pass
+                await self._wait_for_server(pool, address)
             except Exception as e:
-                logger.error(f"Failed to connect to the database: {e}")
                 logger.error(
-                    f"Unrecoverable error while "
-                    f"connecting to '{config.postgres_url}'. Exiting."
+                    f"Unrecoverable error while connecting to the database "
+                    f"at {address}: {e!r}. Exiting."
                 )
                 sys.exit(1)
 
@@ -224,7 +255,8 @@ class DB:
     ) -> tuple[asyncpg.pool.Pool, "PoolConnectionProxy"]:
         """Acquire a new connection, from the replica if readonly and available."""
         if self._pool is None:
-            await self._connect()
+            async with asyncio.timeout(timeout):
+                await self._connect()
         assert self._pool is not None, "Database pool is not initialized"
 
         if readonly and (conn := await self._replica_acquire(timeout)) is not None:
