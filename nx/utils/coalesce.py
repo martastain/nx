@@ -11,6 +11,9 @@ In essence: It's a smart wrapper for async functions that says:
 > If I'm already doing this exact same thing,  don't start it again.
 > Just wait for the one already running to finish and share its result.
 
+Cancelling a caller only stops its own waiting. The operation runs to the end,
+even when no caller is left.
+
 ## Example usage:
 
 ```
@@ -69,14 +72,12 @@ T = TypeVar("T")
 
 class Coalescer[T]:
     _instance: "Coalescer[Any] | None" = None
-    lock: asyncio.Lock
     current_futures: dict[str, asyncio.Task[T]]
 
     def __new__(cls) -> "Coalescer[Any]":
         if cls._instance is None:
             cls._instance = super().__new__(cls)
             cls._instance.current_futures = {}
-            cls._instance.lock = asyncio.Lock()
         return cls._instance
 
     async def __call__(
@@ -86,15 +87,19 @@ class Coalescer[T]:
         **kwargs: Any,
     ) -> T:
         key = _hash_args(func, *args, **kwargs)
-        async with self.lock:
-            if key not in self.current_futures:
-                self.current_futures[key] = asyncio.create_task(func(*args, **kwargs))
+        task = self.current_futures.get(key)
+        if task is None:
+            task = asyncio.create_task(func(*args, **kwargs))
+            self.current_futures[key] = task
 
-        try:
-            return await self.current_futures[key]
-        finally:
-            async with self.lock:
-                self.current_futures.pop(key, None)
+            # The key is built from ids: _refs keeps these objects alive, so
+            # the ids can't be reused while the task runs
+            def release(_: asyncio.Task[T], _refs: Any = (func, args, kwargs)) -> None:
+                self.current_futures.pop(key)
+
+            task.add_done_callback(release)
+        # Shielded: a cancelled caller must not cancel the others
+        return await asyncio.shield(task)
 
 
 coalesce = Coalescer()
