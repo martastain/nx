@@ -103,14 +103,14 @@ def update_progress_object(progress: FFmpegProgress, line: str) -> bool:
         progress.position = float(match.group(1)) / 1_000_000
         progress_changed = True
 
-    match = re.search(r"speed=(\d+\.\d+)", line)
+    match = re.search(r"speed=\s*([\d.]+(?:e[+-]?\d+)?)x", line)
     if match:
         progress.speed = float(match.group(1))
 
     return progress_changed
 
 
-async def ffmpeg(  # noqa: C901, PLR0913, PLR0917
+async def ffmpeg(  # noqa: C901, PLR0912, PLR0913, PLR0917
     cmd: list[str],
     progress_handler: Callable[[FFmpegProgress], Awaitable[None]] | None = None,
     custom_handlers: list[Callable[[str], Awaitable[None]]] | None = None,
@@ -139,7 +139,7 @@ async def ffmpeg(  # noqa: C901, PLR0913, PLR0917
     process = await asyncio.create_subprocess_exec(
         *full_cmd,
         stdin=stdin,
-        stdout=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL,  # nobody reads it: a full pipe blocks
         stderr=asyncio.subprocess.PIPE,
     )
 
@@ -175,6 +175,9 @@ async def ffmpeg(  # noqa: C901, PLR0913, PLR0917
         await process.wait()
 
     finally:
+        if process.returncode is None:  # cancelled, or a handler failed
+            process.kill()
+            await process.wait()
         await cancel_task_if_needed(abort_task)
 
     if check_abort and await check_abort():
