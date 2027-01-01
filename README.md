@@ -12,6 +12,22 @@ reached, that query waits and retries with a growing delay (1 to 30 seconds);
 as a rejected password, a missing database or an untrusted certificate, end the
 process.
 
+### Connection pool
+
+Each process has up to `NX_POSTGRES_POOL_SIZE` (10) connections. A query that gets
+no free connection within 30 seconds raises `ConnectionError`.
+
+A loop over `nx.db.iterate()` holds a connection until it ends, so a query in its
+body needs a second one. When many such loops run at once, they can use up the
+pool and wait for each other. Wrap the loop in a transaction to use one
+connection for both:
+
+```python
+async with nx.db.transaction():
+    async for row in nx.db.iterate("SELECT id FROM items"):
+        await nx.db.execute("UPDATE items SET seen = true WHERE id = $1", row["id"])
+```
+
 ### Transaction savepoints
 
 Nested `nx.db.transaction()` blocks share the outer transaction. To undo just

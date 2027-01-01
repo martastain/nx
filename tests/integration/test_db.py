@@ -155,6 +155,28 @@ async def test_db_iterate_streams_rows() -> None:
     assert [row["value"] for row in rows] == [1, 2, 3]
 
 
+async def test_exhausted_pool_fails_instead_of_hanging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys.modules["nx.db"], "ACQUIRE_TIMEOUT", 0.2)
+    monkeypatch.setenv("NX_POSTGRES_POOL_SIZE", "1")
+    nx.initialize(standalone=True)
+
+    async with asyncio.timeout(5):
+        # The loop holds the only connection
+        async with contextlib.aclosing(nx.db.iterate("SELECT 1")) as rows:
+            async for _ in rows:
+                with pytest.raises(ConnectionError, match="pool timeout"):
+                    await nx.db.execute("SELECT 1")
+                with pytest.raises(ConnectionError, match="pool timeout"):
+                    await anext(nx.db.iterate("SELECT 1"))
+
+        # In a transaction both use its connection
+        async with nx.db.transaction():
+            async for _ in nx.db.iterate("SELECT 1"):
+                await nx.db.execute("SELECT 1")
+
+
 async def test_on_commit_runs_hooks_after_the_outermost_commit() -> None:
     calls: list[str] = []
 
