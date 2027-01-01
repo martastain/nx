@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import ssl
 import sys
 from collections.abc import AsyncIterator
 from typing import Any
@@ -65,10 +66,22 @@ async def test_unavailable_server_is_retried(
     assert "s3cret" not in log
 
 
-async def test_rejected_login_exits_without_logging_the_password(
-    db: DB, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncpg.InvalidPasswordError("login failed"),
+        FileNotFoundError("no client certificate"),
+        PermissionError("unreadable client key"),
+        ssl.SSLCertVerificationError("self-signed certificate"),
+    ],
+)
+async def test_permanent_error_exits_without_logging_the_password(
+    db: DB,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
 ) -> None:
-    use_pool(monkeypatch, FakePool(asyncpg.InvalidPasswordError("login failed")))
+    use_pool(monkeypatch, FakePool(error))
 
     with pytest.raises(SystemExit):
         await db._connect()  # noqa: SLF001

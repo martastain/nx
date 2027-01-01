@@ -9,7 +9,8 @@ Very opinionated set of tools
 The connection pool is created by the first query. While the server can't be
 reached, that query waits and retries with a growing delay (1 to 30 seconds);
 `nx.db.acquire(timeout=...)` limits the wait. Errors that a retry won't fix, such
-as a rejected password or a missing database, end the process.
+as a rejected password, a missing database or an untrusted certificate, end the
+process.
 
 ### Transaction savepoints
 

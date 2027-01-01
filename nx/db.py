@@ -3,6 +3,7 @@ __all__ = ["db"]
 import asyncio
 import datetime as dt
 import socket
+import ssl
 import sys
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
@@ -168,6 +169,8 @@ class DB:
             try:
                 async with pool.acquire():
                     return
+            except (FileNotFoundError, PermissionError, ssl.SSLCertVerificationError):
+                raise  # OSErrors too, but a bad TLS setup: a retry won't fix it
             except _UNAVAILABLE_ERRORS as e:
                 logger.warning(
                     f"Database at {address} is unavailable, retrying in {delay}s: {e!r}"
