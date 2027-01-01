@@ -47,6 +47,11 @@ REPLICA_RETRY_AFTER = 30
 # query when a server stops answering
 CONNECT_TIMEOUT = 10
 
+# Seconds to wait for a free pool connection, unless the caller sets a timeout.
+# Without a limit, tasks that hold one connection and need a second one can
+# wait for each other forever.
+ACQUIRE_TIMEOUT = 30
+
 # Seconds between attempts to open the first connection, doubled up to the max
 CONNECT_RETRY_DELAY = 1
 CONNECT_RETRY_MAX_DELAY = 30
@@ -258,15 +263,23 @@ class DB:
     ) -> tuple[asyncpg.pool.Pool, "PoolConnectionProxy"]:
         """Acquire a new connection, from the replica if readonly and available."""
         if self._pool is None:
-            async with asyncio.timeout(timeout):
-                await self._connect()
+            try:
+                async with asyncio.timeout(timeout):
+                    await self._connect()
+            except TimeoutError as e:
+                raise ConnectionError("Database pool timeout") from e
         assert self._pool is not None, "Database pool is not initialized"
 
         if readonly and (conn := await self._replica_acquire(timeout)) is not None:
             assert self._replica_pool is not None
             return self._replica_pool, conn
 
-        return self._pool, await self._pool.acquire(timeout=timeout)
+        if timeout is None:
+            timeout = ACQUIRE_TIMEOUT
+        try:
+            return self._pool, await self._pool.acquire(timeout=timeout)
+        except TimeoutError as e:
+            raise ConnectionError("Database pool timeout") from e
 
     @asynccontextmanager
     async def acquire(
@@ -292,12 +305,9 @@ class DB:
             yield conn
             return
 
-        try:
-            pool, connection_proxy = await self._pool_acquire(
-                readonly=readonly, timeout=timeout
-            )
-        except TimeoutError as e:
-            raise ConnectionError("Database pool timeout") from e
+        pool, connection_proxy = await self._pool_acquire(
+            readonly=readonly, timeout=timeout
+        )
 
         var = _current_replica if pool is self._replica_pool else _current_connection
         token = var.set(connection_proxy)
@@ -431,7 +441,8 @@ class DB:
         Inside a transaction the query runs in it, so it sees the
         transaction's own writes and locks. Otherwise it gets a connection
         of its own, which `timeout` (seconds) waits for, from the read
-        replica with `readonly`.
+        replica with `readonly`. It is held until the loop ends, so a query
+        in the loop body needs a second one.
         """
         # No context manager and no ContextVar.set() here: a generator may
         # be resumed in, or abandoned by, a different context
