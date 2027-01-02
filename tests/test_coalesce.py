@@ -219,3 +219,27 @@ async def test_call_without_callers_finishes_and_is_released() -> None:
     (task,) = coalesce.current_futures.values()
     assert await task == 1
     assert coalesce.current_futures == {}
+
+
+async def test_error_seen_by_one_caller_is_not_reported_as_unhandled() -> None:
+    """asyncio.shield() reports it on Python 3.14 once a caller is cancelled."""
+    coalesce = Coalescer()
+    reported: list[str] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _loop, context: reported.append(context["message"])
+    )
+
+    async def failing() -> None:
+        await asyncio.sleep(0.05)
+        raise ValueError("boom")
+
+    first = asyncio.create_task(coalesce(failing))
+    second = asyncio.create_task(coalesce(failing))
+    await asyncio.sleep(0.01)
+    first.cancel()
+
+    with pytest.raises(ValueError, match="boom"):
+        await second
+    await asyncio.sleep(0)
+    assert first.cancelled()
+    assert reported == []

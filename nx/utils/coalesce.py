@@ -98,8 +98,11 @@ class Coalescer[T]:
                 self.current_futures.pop(key)
 
             task.add_done_callback(release)
-        # Shielded: a cancelled caller must not cancel the others
-        return await asyncio.shield(task)
+        # A cancelled caller must not cancel the others: wait() leaves the task
+        # running. So does shield(), but on Python 3.14 it also reports the
+        # task's error as unhandled when another caller did receive it.
+        await asyncio.wait([task])
+        return task.result()
 
 
 coalesce = Coalescer()
