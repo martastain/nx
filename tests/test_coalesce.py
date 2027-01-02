@@ -1,4 +1,6 @@
 import asyncio
+import weakref
+from functools import partial
 
 import pytest
 
@@ -180,3 +182,64 @@ async def test_futures_are_released_after_completion() -> None:
     await coalesce(_slow_echo, 1, 0.0)
 
     assert coalesce.current_futures == {}
+
+
+async def test_cancelled_caller_does_not_cancel_the_others() -> None:
+    coalesce = Coalescer()
+    service = Service("a")
+
+    first = asyncio.create_task(coalesce(service.load, 1))
+    second = asyncio.create_task(coalesce(service.load, 1))
+    await asyncio.sleep(0.01)
+    first.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    # A caller that comes later still joins the running call
+    assert await coalesce(service.load, 1) == "a:1"
+    assert await second == "a:1"
+    assert service.calls == 1
+
+
+async def test_call_without_callers_finishes_and_is_released() -> None:
+    coalesce = Coalescer()
+    func = partial(_slow_echo, 1)
+    func_ref = weakref.ref(func)
+
+    caller = asyncio.create_task(coalesce(func))
+    await asyncio.sleep(0.01)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    del func, caller
+
+    # The key holds id(func), so func must outlive the call: a new object at
+    # the same address would get this call's result
+    assert func_ref() is not None
+    (task,) = coalesce.current_futures.values()
+    assert await task == 1
+    assert coalesce.current_futures == {}
+
+
+async def test_error_seen_by_one_caller_is_not_reported_as_unhandled() -> None:
+    """asyncio.shield() reports it on Python 3.14 once a caller is cancelled."""
+    coalesce = Coalescer()
+    reported: list[str] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _loop, context: reported.append(context["message"])
+    )
+
+    async def failing() -> None:
+        await asyncio.sleep(0.05)
+        raise ValueError("boom")
+
+    first = asyncio.create_task(coalesce(failing))
+    second = asyncio.create_task(coalesce(failing))
+    await asyncio.sleep(0.01)
+    first.cancel()
+
+    with pytest.raises(ValueError, match="boom"):
+        await second
+    await asyncio.sleep(0)
+    assert first.cancelled()
+    assert reported == []
